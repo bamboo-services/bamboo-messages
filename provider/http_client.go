@@ -44,34 +44,66 @@ type HTTPClient struct {
 //   - authHeader: 认证头字段名（"Authorization" / "x-api-key" / "x-goog-api-key"）
 //   - authPrefix: 认证头值前缀（"Bearer " 或 ""）
 //   - headers: 额外的自定义请求头
-//   - interceptors: 请求拦截器链；非空时通过 NewInterceptorHTTPClient 包装 *http.Client
+//   - interceptors: 请求拦截器链；非空时通过 NewInterceptorHTTPClient 包装 Transport
+//   - opts: 可选扩展选项（如 [WithHTTPClient] 注入动态代理或自定义 TLS 客户端）
 //
-// 当 interceptors 为空时，使用默认的 &http.Client{}（标准 Transport），
-// 避免无谓的 Transport 包装开销（与 NewInterceptorHTTPClient 零包装契约一致）。
+// 当未传入自定义客户端时，默认使用启用 [http.ProxyFromEnvironment] 的 http.Transport；
+// 当同时传入自定义客户端与拦截器时，自动浅拷贝客户端并将自定义 Transport 作为 baseTransport
+// 传入 [NewInterceptorHTTPClient]，确保代理与超时策略均被完整保留且不污染调用方实例。
 func NewHTTPClient(
 	baseURL, apiKey, authHeader, authPrefix string,
 	headers map[string]string,
 	interceptors []RequestInterceptor,
+	opts ...Option,
 ) *HTTPClient {
+	applied := ApplyOptions(opts...)
+	allInterceptors := interceptors
+	if len(applied.Interceptors) > 0 {
+		merged := make([]RequestInterceptor, 0, len(interceptors)+len(applied.Interceptors))
+		merged = append(merged, interceptors...)
+		merged = append(merged, applied.Interceptors...)
+		allInterceptors = merged
+	}
+
 	hc := &HTTPClient{
 		baseURL:      baseURL,
 		apiKey:       apiKey,
 		authHeader:   authHeader,
 		authPrefix:   authPrefix,
 		headers:      headers,
-		interceptors: interceptors,
+		interceptors: allInterceptors,
 	}
 
-	// 有拦截器时用 interceptorTransport 包装，否则用默认 client
-	if wrapped := NewInterceptorHTTPClient(nil, interceptors); wrapped != nil {
-		hc.client = wrapped
+	newDefaultTransport := func() *http.Transport {
+		return &http.Transport{
+			Proxy:               http.ProxyFromEnvironment,
+			TLSHandshakeTimeout: 10 * time.Second,
+			IdleConnTimeout:     90 * time.Second,
+			ForceAttemptHTTP2:   true,
+		}
+	}
+
+	if applied.HTTPClient != nil {
+		if len(allInterceptors) == 0 {
+			hc.client = applied.HTTPClient
+		} else {
+			baseTransport := applied.HTTPClient.Transport
+			if baseTransport == nil {
+				baseTransport = newDefaultTransport()
+			}
+			wrapped := NewInterceptorHTTPClient(baseTransport, allInterceptors)
+			cloned := *applied.HTTPClient
+			cloned.Transport = wrapped.Transport
+			hc.client = &cloned
+		}
 	} else {
-		hc.client = &http.Client{
-			Transport: &http.Transport{
-				TLSHandshakeTimeout: 10 * time.Second,
-				IdleConnTimeout:     90 * time.Second,
-				ForceAttemptHTTP2:   true,
-			},
+		baseTransport := newDefaultTransport()
+		if wrapped := NewInterceptorHTTPClient(baseTransport, allInterceptors); wrapped != nil {
+			hc.client = wrapped
+		} else {
+			hc.client = &http.Client{
+				Transport: baseTransport,
+			}
 		}
 	}
 

@@ -1,6 +1,8 @@
 package completions
 
 import (
+	"net/http"
+
 	"github.com/bamboo-services/bamboo-messages/provider"
 )
 
@@ -40,6 +42,7 @@ type config struct {
 	degradedReason provider.DegradedReasonStrategy
 	legacyCacheKey bool
 	stripThinkTags bool
+	httpClient     *http.Client
 }
 
 // WithAPIKey 设置 API 密钥。
@@ -141,6 +144,11 @@ func WithStripThinkTags() Option {
 	return func(c *config) { c.stripThinkTags = true }
 }
 
+// WithHTTPClient 注入自定义 *http.Client（如动态代理或自定义 TLS 客户端）。
+func WithHTTPClient(client *http.Client) Option {
+	return func(c *config) { c.httpClient = client }
+}
+
 // ============================================
 // 构造函数
 // ============================================
@@ -173,6 +181,7 @@ func NewCompletionsProviderWithOptions(opts ...Option) *CompletionsProvider {
 		"Bearer ",
 		cfg.headers,
 		cfg.interceptors,
+		provider.WithHTTPClient(cfg.httpClient),
 	)
 
 	return &CompletionsProvider{

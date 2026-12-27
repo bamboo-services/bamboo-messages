@@ -1,6 +1,8 @@
 package anthropic
 
 import (
+	"net/http"
+
 	"github.com/bamboo-services/bamboo-messages/provider"
 )
 
@@ -34,6 +36,7 @@ type config struct {
 	legacyCompat   bool
 	interceptors   []provider.RequestInterceptor
 	degradedReason provider.DegradedReasonStrategy
+	httpClient     *http.Client
 }
 
 // WithAPIKey 设置 API 密钥。
@@ -105,6 +108,11 @@ func WithDegradedReason(strategy provider.DegradedReasonStrategy) Option {
 	return func(c *config) { c.degradedReason = strategy }
 }
 
+// WithHTTPClient 注入自定义 *http.Client（如动态代理或自定义 TLS 客户端）。
+func WithHTTPClient(client *http.Client) Option {
+	return func(c *config) { c.httpClient = client }
+}
+
 // ============================================
 // 构造函数
 // ============================================
@@ -143,6 +151,7 @@ func NewProviderWithOptions(opts ...Option) *Provider {
 		"",
 		cfg.headers,
 		cfg.interceptors,
+		provider.WithHTTPClient(cfg.httpClient),
 	)
 
 	return &Provider{

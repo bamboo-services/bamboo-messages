@@ -1,6 +1,8 @@
 package responses
 
 import (
+	"net/http"
+
 	"github.com/bamboo-services/bamboo-messages/provider"
 )
 
@@ -39,6 +41,7 @@ type config struct {
 	includeReasoningContent bool
 	ignoreEncryptedContent  bool
 	websocketMode           bool
+	httpClient              *http.Client
 }
 
 // WithAPIKey 设置 API 密钥。
@@ -115,6 +118,11 @@ func WithWebSocketMode(enabled bool) Option {
 	return func(c *config) { c.websocketMode = enabled }
 }
 
+// WithHTTPClient 注入自定义 *http.Client（如动态代理或自定义 TLS 客户端）。
+func WithHTTPClient(client *http.Client) Option {
+	return func(c *config) { c.httpClient = client }
+}
+
 // ============================================
 // 构造函数
 // ============================================
@@ -147,6 +155,7 @@ func NewResponsesProviderWithOptions(opts ...Option) *ResponsesProvider {
 		"Bearer ",
 		cfg.headers,
 		cfg.interceptors,
+		provider.WithHTTPClient(cfg.httpClient),
 	)
 
 	return &ResponsesProvider{

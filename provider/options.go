@@ -1,5 +1,7 @@
 package provider
 
+import "net/http"
+
 // ============================================
 // 流式中断降级策略
 // ============================================
@@ -59,6 +61,11 @@ type Options struct {
 	// 按 WithInterceptor 调用顺序追加，ApplyInterceptors 也按此顺序执行。
 	// nil 或空切片表示无拦截器，ApplyInterceptors 会原样返回 body（零开销）。
 	Interceptors []RequestInterceptor
+
+	// HTTPClient 可选的自定义 *http.Client（如动态代理传输或自定义 TLS 配置）。
+	//
+	// 为 nil 时使用内置带 http.ProxyFromEnvironment 的默认客户端。
+	HTTPClient *http.Client
 }
 
 // Option 配置 Options 的函数选项（公共版本）。
@@ -84,6 +91,20 @@ func WithInterceptor(fn RequestInterceptor) Option {
 			return // 防御：拒绝 nil
 		}
 		o.Interceptors = append(o.Interceptors, fn)
+	}
+}
+
+// WithHTTPClient 注入自定义 *http.Client。
+//
+// 传入 nil 时保持默认行为（使用带 http.ProxyFromEnvironment 的默认 http.Transport）。
+// 当同时存在请求拦截器时，SDK 会在不修改调用方原始 *http.Client 的前提下，
+// 将自定义客户端的 Transport 作为 baseTransport 传递给 NewInterceptorHTTPClient。
+func WithHTTPClient(client *http.Client) Option {
+	return func(o *Options) {
+		if client == nil {
+			return
+		}
+		o.HTTPClient = client
 	}
 }
 

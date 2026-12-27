@@ -382,3 +382,84 @@ func TestHTTPClient_DoWithDebug(t *testing.T) {
 		t.Errorf("expected method 'POST', got: %q", req.method)
 	}
 }
+
+// --------------------------------------------
+// Proxy 默认配置与 WithHTTPClient 注入测试（v1.2.2）
+// --------------------------------------------
+
+type recordingRoundTripper struct {
+	base   http.RoundTripper
+	called int
+	header string
+}
+
+func (r *recordingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.called++
+	if r.header != "" {
+		req.Header.Set("X-Custom-Transport", r.header)
+	}
+	return r.base.RoundTrip(req)
+}
+
+func TestHTTPClient_DefaultTransportHasProxyFromEnvironment(t *testing.T) {
+	hc := NewHTTPClient("https://api.example.com", "key", "Authorization", "Bearer ", nil, nil)
+	tr, ok := hc.client.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected *http.Transport, got %T", hc.client.Transport)
+	}
+	if tr.Proxy == nil {
+		t.Fatal("expected default http.Transport.Proxy to be configured (http.ProxyFromEnvironment), got nil")
+	}
+}
+
+func TestHTTPClient_WithCustomHTTPClient_NoInterceptors(t *testing.T) {
+	srv, ch := captureRequest(t, 200)
+	defer srv.Close()
+
+	rt := &recordingRoundTripper{base: http.DefaultTransport, header: "direct-custom"}
+	custom := &http.Client{Transport: rt}
+
+	hc := NewHTTPClient(srv.URL, "key", "Authorization", "Bearer ", nil, nil, WithHTTPClient(custom))
+	if hc.client != custom {
+		t.Fatal("expected custom *http.Client to be used directly when interceptors are empty")
+	}
+	if _, err := hc.Do(context.Background(), "POST", "/v1/test", []byte(`{}`)); err != nil {
+		t.Fatalf("Do failed: %v", err)
+	}
+	req := <-ch
+	if rt.called != 1 {
+		t.Fatalf("expected custom RoundTripper called once, got %d", rt.called)
+	}
+	if req.headers["X-Custom-Transport"] != "direct-custom" {
+		t.Errorf("expected custom transport header, got %q", req.headers["X-Custom-Transport"])
+	}
+}
+
+func TestHTTPClient_WithCustomHTTPClient_AndInterceptorsPreservesTransport(t *testing.T) {
+	srv, ch := captureRequest(t, 200)
+	defer srv.Close()
+
+	rt := &recordingRoundTripper{base: http.DefaultTransport, header: "wrapped-custom"}
+	custom := &http.Client{Transport: rt}
+	interceptor := func(ctx context.Context, body []byte) ([]byte, error) {
+		return []byte(`{"rewritten":true}`), nil
+	}
+
+	hc := NewHTTPClient(srv.URL, "key", "Authorization", "Bearer ", nil, []RequestInterceptor{interceptor}, WithHTTPClient(custom))
+	if custom.Transport != rt {
+		t.Fatal("must not mutate caller custom *http.Client.Transport")
+	}
+	if _, err := hc.Do(context.Background(), "POST", "/v1/test", []byte(`{"orig":1}`)); err != nil {
+		t.Fatalf("Do failed: %v", err)
+	}
+	req := <-ch
+	if rt.called != 1 {
+		t.Fatalf("expected custom RoundTripper called through interceptorTransport, got %d", rt.called)
+	}
+	if req.headers["X-Custom-Transport"] != "wrapped-custom" {
+		t.Errorf("expected custom transport header, got %q", req.headers["X-Custom-Transport"])
+	}
+	if string(req.body) != `{"rewritten":true}` {
+		t.Errorf("expected interceptor-rewritten body, got %s", string(req.body))
+	}
+}
