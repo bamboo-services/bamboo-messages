@@ -67,7 +67,7 @@ func (p *ResponsesProvider) buildWebSocketPayload(model, systemPrompt string, me
 // 核心逻辑：
 //  1. 将 messages 与 config 参数转为官方 {"type":"response.create", ...} 格式，强制移除 stream 与 background 字段；
 //  2. 运行请求拦截器链（如果有注册），支持对序列化后的 JSON 负载进行自定义改写；
-//  3. 发起 [ws.Dial] 连接目标服务，记录 RequestSentAt 与 ResponseHeaderAt 物理时间锚点；
+//  3. 发起 [ws.DialWithHTTPClient] 连接目标服务（复用 WithHTTPClient 注入的代理与 TLS 传输层），记录 RequestSentAt 与 ResponseHeaderAt 物理时间锚点；
 //  4. 循环读取服务端返回的事件帧，针对 error、response.created、response.output_item.* 等事件转换为对应的 [provider.StreamEvent]；
 //  5. 若首帧遇到连接或认证级错误，直接作为带有精准 HTTP 状态码的 StreamTypeError 发出并提前终止。
 func (p *ResponsesProvider) chatViaWebSocket(ctx context.Context, systemPrompt string, messages []provider.Message, config *provider.ChatConfig) <-chan provider.StreamEvent {
@@ -112,7 +112,7 @@ func (p *ResponsesProvider) chatViaWebSocket(ctx context.Context, systemPrompt s
 		provider.DebugRequest("openai-responses-ws", "WS "+wsURL+" (model="+config.Model+")", headers, json.RawMessage(body))
 
 		requestSentAt := time.Now()
-		conn, err := ws.Dial(ctx, wsURL, headers)
+		conn, err := ws.DialWithHTTPClient(ctx, wsURL, headers, p.httpClient.RawClient())
 		responseHeaderAt := time.Now()
 		if err != nil {
 			statusCode := 0

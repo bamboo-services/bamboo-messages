@@ -203,6 +203,14 @@ func (c *HTTPClient) Interceptors() []RequestInterceptor {
 	return c.interceptors
 }
 
+// RawClient 返回底层封装的 [*http.Client]，供 WebSocket 握手复用代理路由、自定义拨号器与 TLS 配置。
+func (c *HTTPClient) RawClient() *http.Client {
+	if c == nil {
+		return nil
+	}
+	return c.client
+}
+
 // ============================================
 // 内部辅助方法
 // ============================================

@@ -38,6 +38,14 @@ type interceptorTransport struct {
 	transportName string
 }
 
+// Unwrap 返回被拦截器包装的底层 [http.RoundTripper]，供 WebSocket 等底层拨号器提取代理与 TLS 配置。
+func (t *interceptorTransport) Unwrap() http.RoundTripper {
+	if t == nil {
+		return nil
+	}
+	return t.base
+}
+
 // RoundTrip 实现 http.RoundTripper 接口。
 //
 // 流程：

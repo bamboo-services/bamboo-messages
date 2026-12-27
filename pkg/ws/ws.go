@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -78,6 +79,22 @@ type Conn struct {
 //   - 若目标服务端返回非 101 状态码，返回包含状态码与响应体的 [*HandshakeError]；
 //   - 若网络不可达、TLS 证书不合法或握手密钥回执不匹配，返回对应底层的 error。
 func Dial(ctx context.Context, rawURL string, headers map[string]string) (*Conn, error) {
+	return DialWithHTTPClient(ctx, rawURL, headers, nil)
+}
+
+// DialWithHTTPClient 复用指定 [*http.Client] 的传输层配置发起客户端 WebSocket 握手。
+//
+// 当 client 为 nil 时，等价于 [Dial] 直接建连；当 client 非 nil 时，按如下优先级解析底层传输层：
+//  1. 解包标准 [*http.Transport] 或实现 BaseTransport/CurrentTransport/ProxyTransport/Unwrap 的动态代理 RoundTripper；
+//  2. 若命中 [http.Transport.Proxy]，自动通过 HTTP/HTTPS CONNECT 隧道（含 Proxy-Authorization 与 ProxyConnectHeader）
+//     或纯标准库 RFC 1928/1929 SOCKS5 隧道建立到目标主机的底层连接；
+//  3. 若未提取到 [*http.Transport] 但自定义 RoundTripper 实现了 DialProxyContext 或 DialContext，则使用其拨号；
+//  4. 若目标为 wss://，复用 [http.Transport.TLSClientConfig]（克隆后补齐 ServerName 与 MinVersion）完成 TLS 握手，
+//     再执行 RFC 6455 WebSocket 升级握手。
+func DialWithHTTPClient(ctx context.Context, rawURL string, headers map[string]string, client *http.Client) (*Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	u, err := normalizeWSURL(rawURL)
 	if err != nil {
 		return nil, err
@@ -92,17 +109,23 @@ func Dial(ctx context.Context, rawURL string, headers map[string]string) (*Conn,
 		}
 	}
 
-	var d net.Dialer
-	netConn, err := d.DialContext(ctx, "tcp", hostPort)
+	var rt http.RoundTripper
+	if client != nil {
+		rt = client.Transport
+		if rt == nil {
+			rt = http.DefaultTransport
+		}
+	}
+
+	tr, customDial := extractTransportAndDialer(rt)
+	netConn, err := dialUnderlyingConn(ctx, u, hostPort, tr, customDial)
 	if err != nil {
 		return nil, err
 	}
 
 	if u.Scheme == "wss" {
-		tlsConn := tls.Client(netConn, &tls.Config{
-			ServerName: u.Hostname(),
-			MinVersion: tls.VersionTLS12,
-		})
+		tlsCfg := cloneTLSConfigForHost(tr, u.Hostname())
+		tlsConn := tls.Client(netConn, tlsCfg)
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = netConn.Close()
 			return nil, err
@@ -179,6 +202,366 @@ func Dial(ctx context.Context, rawURL string, headers map[string]string) (*Conn,
 		br:       br,
 		isClient: true,
 	}, nil
+}
+
+type wsDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+func extractTransportAndDialer(rt http.RoundTripper) (*http.Transport, wsDialFunc) {
+	var customDial wsDialFunc
+	for depth := 0; rt != nil && depth < 8; depth++ {
+		switch t := rt.(type) {
+		case *http.Transport:
+			return t, customDial
+		case interface{ BaseTransport() *http.Transport }:
+			if base := t.BaseTransport(); base != nil {
+				return base, customDial
+			}
+			return nil, customDial
+		case interface{ CurrentTransport() *http.Transport }:
+			if cur := t.CurrentTransport(); cur != nil {
+				return cur, customDial
+			}
+			return nil, customDial
+		case interface{ ProxyTransport() *http.Transport }:
+			if pt := t.ProxyTransport(); pt != nil {
+				return pt, customDial
+			}
+			return nil, customDial
+		}
+		if customDial == nil {
+			if pd, ok := rt.(interface {
+				DialProxyContext(ctx context.Context, network, addr string) (net.Conn, error)
+			}); ok {
+				customDial = pd.DialProxyContext
+			} else if dc, ok := rt.(interface {
+				DialContext(ctx context.Context, network, addr string) (net.Conn, error)
+			}); ok {
+				customDial = dc.DialContext
+			}
+		}
+		unwrapper, ok := rt.(interface{ Unwrap() http.RoundTripper })
+		if !ok {
+			break
+		}
+		rt = unwrapper.Unwrap()
+	}
+	return nil, customDial
+}
+
+func cloneTLSConfigForHost(tr *http.Transport, serverName string) *tls.Config {
+	var cfg *tls.Config
+	if tr != nil && tr.TLSClientConfig != nil {
+		cfg = tr.TLSClientConfig.Clone()
+	} else {
+		cfg = &tls.Config{}
+	}
+	if cfg.ServerName == "" {
+		cfg.ServerName = serverName
+	}
+	if cfg.MinVersion == 0 {
+		cfg.MinVersion = tls.VersionTLS12
+	}
+	return cfg
+}
+
+func dialUnderlyingConn(
+	ctx context.Context,
+	targetURL *url.URL,
+	targetHostPort string,
+	tr *http.Transport,
+	customDial wsDialFunc,
+) (net.Conn, error) {
+	var rawDial wsDialFunc
+	switch {
+	case tr != nil && tr.DialContext != nil:
+		rawDial = tr.DialContext
+	case customDial != nil:
+		rawDial = customDial
+	default:
+		var d net.Dialer
+		rawDial = d.DialContext
+	}
+
+	if tr == nil || tr.Proxy == nil {
+		return rawDial(ctx, "tcp", targetHostPort)
+	}
+
+	// 将 ws/wss 映射为 http/https 后再交给 Transport.Proxy，确保标准 http.ProxyFromEnvironment
+	// 正确识别 HTTPS_PROXY（同时兼容自定义动态代理的 scheme 匹配与 Bypass 绕过判定）。
+	proxyReqURL := *targetURL
+	if proxyReqURL.Scheme == "wss" {
+		proxyReqURL.Scheme = "https"
+	} else {
+		proxyReqURL.Scheme = "http"
+	}
+	proxyURL, err := tr.Proxy(&http.Request{
+		Method: http.MethodGet,
+		URL:    &proxyReqURL,
+		Host:   proxyReqURL.Host,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("websocket: resolve proxy: %w", err)
+	}
+	if proxyURL == nil {
+		return rawDial(ctx, "tcp", targetHostPort)
+	}
+
+	switch strings.ToLower(proxyURL.Scheme) {
+	case "http", "https":
+		return dialViaHTTPConnectProxy(ctx, rawDial, tr, proxyURL, targetHostPort)
+	case "socks5", "socks5h":
+		return dialViaSOCKS5Proxy(ctx, rawDial, proxyURL, targetHostPort)
+	default:
+		return nil, fmt.Errorf("websocket: unsupported proxy scheme %q", proxyURL.Scheme)
+	}
+}
+
+func dialViaHTTPConnectProxy(
+	ctx context.Context,
+	rawDial wsDialFunc,
+	tr *http.Transport,
+	proxyURL *url.URL,
+	targetHostPort string,
+) (net.Conn, error) {
+	proxyScheme := strings.ToLower(proxyURL.Scheme)
+	proxyHostPort := proxyURL.Host
+	if proxyURL.Port() == "" {
+		defaultPort := "80"
+		if proxyScheme == "https" {
+			defaultPort = "443"
+		}
+		proxyHostPort = net.JoinHostPort(proxyURL.Hostname(), defaultPort)
+	}
+
+	conn, err := rawDial(ctx, "tcp", proxyHostPort)
+	if err != nil {
+		return nil, err
+	}
+
+	if proxyScheme == "https" {
+		tlsConn := tls.Client(conn, cloneTLSConfigForHost(tr, proxyURL.Hostname()))
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		conn = tlsConn
+	}
+
+	connectReq := &http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Opaque: targetHostPort},
+		Host:   targetHostPort,
+		Header: make(http.Header),
+	}
+	if tr != nil && tr.ProxyConnectHeader != nil {
+		for k, vals := range tr.ProxyConnectHeader {
+			for _, v := range vals {
+				connectReq.Header.Add(k, v)
+			}
+		}
+	}
+	if tr != nil && tr.GetProxyConnectHeader != nil {
+		extra, hdrErr := tr.GetProxyConnectHeader(ctx, proxyURL, targetHostPort)
+		if hdrErr != nil {
+			_ = conn.Close()
+			return nil, hdrErr
+		}
+		for k, vals := range extra {
+			for _, v := range vals {
+				connectReq.Header.Add(k, v)
+			}
+		}
+	}
+	if proxyURL.User != nil && connectReq.Header.Get("Proxy-Authorization") == "" {
+		user := proxyURL.User.Username()
+		pass, _ := proxyURL.User.Password()
+		cred := base64.StdEncoding.EncodeToString([]byte(user + ":" + pass))
+		connectReq.Header.Set("Proxy-Authorization", "Basic "+cred)
+	}
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	if err := connectReq.Write(conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, connectReq)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		_ = conn.Close()
+		return nil, &HandshakeError{
+			StatusCode: resp.StatusCode,
+			Body:       body,
+		}
+	}
+	_ = resp.Body.Close()
+
+	if br.Buffered() > 0 {
+		return &bufferedWSConn{Conn: conn, reader: br}, nil
+	}
+	return conn, nil
+}
+
+func dialViaSOCKS5Proxy(
+	ctx context.Context,
+	rawDial wsDialFunc,
+	proxyURL *url.URL,
+	targetHostPort string,
+) (net.Conn, error) {
+	proxyHostPort := proxyURL.Host
+	if proxyURL.Port() == "" {
+		proxyHostPort = net.JoinHostPort(proxyURL.Hostname(), "1080")
+	}
+	targetHost, portStr, err := net.SplitHostPort(targetHostPort)
+	if err != nil {
+		return nil, fmt.Errorf("websocket: invalid target address %q: %w", targetHostPort, err)
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return nil, fmt.Errorf("websocket: invalid target port %q", portStr)
+	}
+
+	conn, err := rawDial(ctx, "tcp", proxyHostPort)
+	if err != nil {
+		return nil, err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+
+	hasAuth := proxyURL.User != nil
+	var greet []byte
+	if hasAuth {
+		greet = []byte{0x05, 0x02, 0x00, 0x02}
+	} else {
+		greet = []byte{0x05, 0x01, 0x00}
+	}
+	if _, err := conn.Write(greet); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	var methodResp [2]byte
+	if _, err := io.ReadFull(conn, methodResp[:]); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if methodResp[0] != 0x05 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("websocket: unexpected socks5 version %d", methodResp[0])
+	}
+	switch methodResp[1] {
+	case 0x00:
+		// 无需认证
+	case 0x02:
+		if !hasAuth {
+			_ = conn.Close()
+			return nil, errors.New("websocket: socks5 proxy requires authentication")
+		}
+		user := proxyURL.User.Username()
+		pass, _ := proxyURL.User.Password()
+		if len(user) > 255 || len(pass) > 255 {
+			_ = conn.Close()
+			return nil, errors.New("websocket: socks5 credentials exceed 255 bytes")
+		}
+		authBuf := make([]byte, 0, 3+len(user)+len(pass))
+		authBuf = append(authBuf, 0x01, byte(len(user)))
+		authBuf = append(authBuf, user...)
+		authBuf = append(authBuf, byte(len(pass)))
+		authBuf = append(authBuf, pass...)
+		if _, err := conn.Write(authBuf); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		var authResp [2]byte
+		if _, err := io.ReadFull(conn, authResp[:]); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		if authResp[1] != 0x00 {
+			_ = conn.Close()
+			return nil, fmt.Errorf("websocket: socks5 username/password authentication failed (status %d)", authResp[1])
+		}
+	default:
+		_ = conn.Close()
+		return nil, fmt.Errorf("websocket: socks5 proxy rejected auth methods (0x%02x)", methodResp[1])
+	}
+
+	// RFC 1928 CONNECT 请求
+	reqBuf := make([]byte, 0, 7+len(targetHost))
+	reqBuf = append(reqBuf, 0x05, 0x01, 0x00)
+	if ip := net.ParseIP(targetHost); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			reqBuf = append(reqBuf, 0x01)
+			reqBuf = append(reqBuf, ip4...)
+		} else {
+			reqBuf = append(reqBuf, 0x04)
+			reqBuf = append(reqBuf, ip.To16()...)
+		}
+	} else {
+		if len(targetHost) > 255 {
+			_ = conn.Close()
+			return nil, errors.New("websocket: socks5 target hostname exceeds 255 bytes")
+		}
+		reqBuf = append(reqBuf, 0x03, byte(len(targetHost)))
+		reqBuf = append(reqBuf, targetHost...)
+	}
+	reqBuf = append(reqBuf, byte(portNum>>8), byte(portNum&0xff))
+	if _, err := conn.Write(reqBuf); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+
+	var repHdr [4]byte
+	if _, err := io.ReadFull(conn, repHdr[:]); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if repHdr[0] != 0x05 || repHdr[1] != 0x00 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("websocket: socks5 CONNECT failed with reply code 0x%02x", repHdr[1])
+	}
+	var discardLen int
+	switch repHdr[3] {
+	case 0x01:
+		discardLen = 4 + 2
+	case 0x04:
+		discardLen = 16 + 2
+	case 0x03:
+		var ln [1]byte
+		if _, err := io.ReadFull(conn, ln[:]); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		discardLen = int(ln[0]) + 2
+	default:
+		_ = conn.Close()
+		return nil, fmt.Errorf("websocket: socks5 unsupported reply address type 0x%02x", repHdr[3])
+	}
+	if _, err := io.CopyN(io.Discard, conn, int64(discardLen)); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return conn, nil
+}
+
+type bufferedWSConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *bufferedWSConn) Read(p []byte) (int, error) {
+	return c.reader.Read(p)
 }
 
 // Upgrade 将服务端收到的标准 HTTP 请求升级为 WebSocket 连接（RFC 6455）。
